@@ -2,11 +2,18 @@ import { addDays, type DateOnly, fromWarsawDateTimeLocal, warsawDate } from '@lo
 import type { PrismaClient } from '../src/generated/prisma/client';
 import { PasswordHasher } from '../src/modules/auth/password-hasher';
 import { toDbDate } from '../src/modules/permits/permit-dates';
-import { DEMO_ORGANIZATIONS, DEMO_PERMIT_TYPES, DEMO_WATERS, demoId } from './demo-data';
+import {
+  DEMO_ORGANIZATIONS,
+  DEMO_PERMIT_TYPES,
+  DEMO_USERS,
+  DEMO_WATERS,
+  demoId,
+} from './demo-data';
 import {
   assertDemoPassword,
   insertCheckedCatches,
   insertPaidPermit,
+  signOutEverywhere,
   type SeedCatch,
   type SeedPermit,
   type Tx,
@@ -27,13 +34,19 @@ import {
  * anglers with a season of permits and catches, inspections, a pending organization and water
  * suggestions — so the map, the statistics and the queues of the super admin are not empty.
  * The season is generated from a fixed seed: every run produces the same people and the same
- * days, counted back from the Warsaw day of the run. Idempotent like seedDemoData.
+ * days, counted back from the Warsaw day of the run. Never in production (seed.ts refuses it).
+ *
+ * A second run, like seedDemoData, sets the setup again (organizations, accounts with the demo
+ * password and signed out, permit types, rules) and creates only the permits, catches and
+ * inspections whose fixed id is missing. Unlike it, a showcase water taken by another
+ * organization stops the run: the showcase cannot sell permits on it.
  */
 export async function seedShowcaseData(
   prisma: PrismaClient,
   options: { password: string; now: Date },
 ): Promise<void> {
   assertDemoPassword(options.password);
+  await assertShowcaseCatalogue(prisma);
   const passwordHash = await new PasswordHasher().hash(options.password);
   const today = warsawDate(options.now);
 
@@ -46,7 +59,9 @@ export async function seedShowcaseData(
       await seedRules(tx, waterIds);
       await seedSuggestions(tx);
       const season = await planSeason(tx, userIds, today);
-      for (const permit of season.permits) {
+      // Numbered in the order of purchase, as the shop would have numbered them.
+      const byPurchase = [...season.permits].sort((a, b) => a.validFrom.localeCompare(b.validFrom));
+      for (const permit of byPurchase) {
         await insertPaidPermit(tx, permit);
       }
       await insertCheckedCatches(tx, season.catches, options.now);
@@ -55,6 +70,22 @@ export async function seedShowcaseData(
     // Hundreds of rows, each catch checked against those before it.
     { timeout: 120_000 },
   );
+}
+
+const missingCatalogue = (missing: string[]) =>
+  `Waters OSM ${missing.join(', ')} are missing: import data/waters/poland-osm.csv before SEED_SHOWCASE`;
+
+/** Before any write: the showcase organizations sell permits on these catalogue rows. */
+export async function assertShowcaseCatalogue(prisma: PrismaClient | Tx): Promise<void> {
+  const wanted = SHOWCASE_ORGANIZATIONS.flatMap((org) => org.waters);
+  const found = await prisma.fishingWater.findMany({
+    where: { source: 'OSM', sourceRef: { in: wanted } },
+    select: { sourceRef: true },
+  });
+  const missing = wanted.filter((ref) => !found.some((row) => row.sourceRef === ref));
+  if (missing.length > 0) {
+    throw new Error(missingCatalogue(missing));
+  }
 }
 
 /** Deterministic PRNG (mulberry32): the same season on every run and every machine. */
@@ -101,9 +132,7 @@ async function connectWaters(tx: Tx, now: Date) {
         where: { source_sourceRef: { source: 'OSM', sourceRef } },
       });
       if (!water) {
-        throw new Error(
-          `Water OSM ${sourceRef} is missing: import data/waters/poland-osm.csv before SEED_SHOWCASE`,
-        );
+        throw new Error(missingCatalogue([sourceRef]));
       }
       if (water.organizationId && water.organizationId !== org.id) {
         throw new Error(`Water OSM ${sourceRef} belongs to organization ${water.organizationId}`);
@@ -161,6 +190,7 @@ async function seedUsers(tx: Tx, passwordHash: string, now: Date) {
       create: data,
       update: data,
     });
+    await signOutEverywhere(tx, id, now);
     if (role && organizationId) {
       await tx.membership.upsert({
         where: { userId_organizationId_role: { userId: id, organizationId, role } },
@@ -231,7 +261,10 @@ async function seedPendingOrganization(tx: Tx) {
   }
 }
 
-/** Anglers' suggestions in the super admin's queue; one published or removed is not restored. */
+/**
+ * Anglers' suggestions in the super admin's queue. A published one stays published; a rejected
+ * one (rejecting deletes the row) comes back on the next run, ready for the next demo.
+ */
 async function seedSuggestions(tx: Tx) {
   for (const { sourceRef, ...water } of SHOWCASE_SUGGESTIONS) {
     const existing = await tx.fishingWater.findUnique({
@@ -249,7 +282,14 @@ interface PlannedSeason {
   permits: SeedPermit[];
   catches: SeedCatch[];
   /** Days with catches on a permit: where an inspector may have met the angler. */
-  outings: { permitId: string; organizationId: string; day: DateOnly; userId: string }[];
+  outings: {
+    permitId: string;
+    organizationId: string;
+    day: DateOnly;
+    userId: string;
+    /** Warsaw wall-clock minutes of the last catch of the outing. */
+    lastMinute: number;
+  }[];
 }
 
 interface Seller {
@@ -286,6 +326,10 @@ function sellers(): Seller[] {
     })),
   ];
 }
+
+const DAWN = 5 * 60 + 30;
+const AFTER_PURCHASE = 12 * 60 + 30;
+const LAST_CAST = 21 * 60 + 30;
 
 async function planSeason(
   tx: Tx,
@@ -327,22 +371,29 @@ async function planSeason(
     return permit;
   };
 
+  const clock = (minutes: number) =>
+    `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+
+  /**
+   * An outing: up to `count` fish from `earliest` on (minutes after Warsaw midnight), in the
+   * order of the day and not after 21:30 — after the purchase, before the inspector.
+   */
   const fish = (
     userId: string,
     permit: SeedPermit,
     shop: (typeof shops)[number],
     day: DateOnly,
     count: number,
+    earliest: number,
   ) => {
     const water = rng.pick(shop.waters);
-    const minutes = rng.int(5 * 60 + 30, 19 * 60 + 30);
-    for (let i = 0; i < count; i += 1) {
+    let minute = rng.int(earliest, 18 * 60);
+    let lastMinute = minute;
+    for (let i = 0; i < count && minute <= LAST_CAST; i += 1) {
       const species = rng.weighted(SHOWCASE_CATCH_SPECIES);
       const lengthCm = rng.int(species.minCm, species.maxCm);
       const kept = rng.next() < species.keptShare;
       const weightG = kept || rng.next() < 0.5 ? Math.round(species.k * lengthCm ** 3) : null;
-      const at = minutes + i * rng.int(15, 70);
-      const time = `${String(Math.min(Math.floor(at / 60), 21)).padStart(2, '0')}:${String(at % 60).padStart(2, '0')}`;
       catchNo += 1;
       season.catches.push({
         clientId: demoId(16, catchNo),
@@ -350,13 +401,21 @@ async function planSeason(
         permitId: permit.id,
         waterId: waterId(water.source, water.sourceRef),
         latinName: species.latinName,
-        caughtAt: fromWarsawDateTimeLocal(`${day}T${time}`)!,
+        caughtAt: fromWarsawDateTimeLocal(`${day}T${clock(minute)}`)!,
         lengthCm,
         weightG,
         kept,
       });
+      lastMinute = minute;
+      minute += rng.int(15, 70);
     }
-    season.outings.push({ permitId: permit.id, organizationId: shop.organizationId, day, userId });
+    season.outings.push({
+      permitId: permit.id,
+      organizationId: shop.organizationId,
+      day,
+      userId,
+      lastMinute,
+    });
   };
 
   for (const angler of SHOWCASE_ANGLERS) {
@@ -370,7 +429,7 @@ async function planSeason(
     const days = new Set<number>();
     while (days.size < outings) days.add(rng.int(1, seasonStart - 1));
     for (const daysAgo of days) {
-      fish(userId, yearly, home, addDays(today, -daysAgo), rng.int(1, 4));
+      fish(userId, yearly, home, addDays(today, -daysAgo), rng.int(1, 4), DAWN);
     }
     // Day and week permits anywhere: trips.
     for (let trip = 0; trip < angler.trips; trip += 1) {
@@ -379,13 +438,18 @@ async function planSeason(
       const short = rng.pick(shop.types.filter((type) => type.durationDays < 365));
       const daysAgo = rng.int(2, 230);
       const permit = buy(userId, shop, short, addDays(today, -daysAgo));
-      fish(userId, permit, shop, addDays(today, -daysAgo), rng.int(1, 3));
+      // insertPaidPermit buys it at noon of its first day: the fishing starts after that.
+      fish(userId, permit, shop, addDays(today, -daysAgo), rng.int(1, 3), AFTER_PURCHASE);
     }
   }
   return season;
 }
 
-/** About one outing in six met an inspector of the selling organization, if it has one. */
+/**
+ * About one outing in six met an inspector of the selling organization, if it has one: 20
+ * minutes after the last fish, so the protocol sees the whole outing (VIOLATION when any of its
+ * catches was rejected).
+ */
 async function seedInspections(
   tx: Tx,
   season: PlannedSeason,
@@ -398,8 +462,11 @@ async function seedInspections(
     if (inspector) inspectors.set(org.id, userIds[inspector.key]!);
   }
   const sielawa = DEMO_ORGANIZATIONS.find((org) => org.key === 'sielawa')!;
-  const sielawaInspector = await tx.user.findUnique({ where: { email: 'straznik@lowisko.test' } });
-  if (sielawaInspector) inspectors.set(sielawa.id, sielawaInspector.id);
+  const sielawaInspector = DEMO_USERS.find((user) => user.key === 'inspector')!;
+  const { id: sielawaInspectorId } = await tx.user.findUniqueOrThrow({
+    where: { email: sielawaInspector.email },
+  });
+  inspectors.set(sielawa.id, sielawaInspectorId);
 
   const rng = random(7);
   let n = 0;
@@ -410,14 +477,14 @@ async function seedInspections(
     n += 1;
     const id = demoId(17, n);
     if (await tx.inspection.findUnique({ where: { id } })) continue;
+    const performedAt = fromWarsawDateTimeLocal(
+      `${outing.day}T${String(Math.floor((outing.lastMinute + 20) / 60)).padStart(2, '0')}:${String((outing.lastMinute + 20) % 60).padStart(2, '0')}`,
+    )!;
     const rejected = await tx.catchRecord.count({
       where: {
         permitId: outing.permitId,
         syncStatus: 'REJECTED',
-        caughtAt: {
-          gte: fromWarsawDateTimeLocal(`${outing.day}T00:00`)!,
-          lt: fromWarsawDateTimeLocal(`${addDays(outing.day, 1)}T00:00`)!,
-        },
+        caughtAt: { gte: fromWarsawDateTimeLocal(`${outing.day}T00:00`)!, lte: performedAt },
       },
     });
     await tx.inspection.create({
@@ -426,7 +493,7 @@ async function seedInspections(
         permitId: outing.permitId,
         inspectorId,
         organizationId: outing.organizationId,
-        performedAt: fromWarsawDateTimeLocal(`${outing.day}T${rejected ? '10:15' : '08:30'}`)!,
+        performedAt,
         result: rejected ? 'VIOLATION' : 'OK',
         notes: rejected ? 'Ryba niezgodna z zasadami łowiska — pouczenie.' : null,
       },

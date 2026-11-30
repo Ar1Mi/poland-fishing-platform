@@ -6,8 +6,10 @@
 #   pnpm demo:reset   recreate lowisko_demo and fill it
 #   pnpm demo:api     start the API on lowisko_demo (web: pnpm --filter web dev)
 #
-# The QR signing keys and the JWT secret are generated once into .demo/secrets.env (not in git):
-# QR codes and sessions survive restarts of the API. Delete the file to rotate them.
+# The QR signing keys, the JWT secret and the password of the demo accounts are generated once
+# into .demo/secrets.env (not in git): QR codes and sessions survive restarts of the API, and
+# `reset` prints the password. Delete the file to rotate them; set SEED_DEMO_PASSWORD to choose
+# the password yourself (it then wins over the file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,20 +17,32 @@ DB_NAME=lowisko_demo
 DATABASE_URL="postgresql://lowisko:lowisko@localhost:5432/${DB_NAME}"
 CATALOGUE=data/waters/poland-osm.csv
 SECRETS=.demo/secrets.env
-# Local stand only: a public deployment sets its own SEED_DEMO_PASSWORD of 16+ characters.
-export SEED_DEMO_PASSWORD="${SEED_DEMO_PASSWORD:-Demo-Lowisko-2026}"
+CHOSEN_PASSWORD="${SEED_DEMO_PASSWORD:-}"
 
+# Written to a temporary file first: a failed key generation must not leave a half file
+# that the next run would take as complete.
 ensure_secrets() {
-  if [[ -f "$SECRETS" ]]; then
-    return
+  if [[ ! -f "$SECRETS" ]]; then
+    mkdir -p "$(dirname "$SECRETS")"
+    local tmp
+    tmp="$(mktemp "${SECRETS}.XXXXXX")"
+    chmod 600 "$tmp"
+    {
+      (cd apps/api && node_modules/.bin/tsx src/cli/generate-qr-keys.ts) | sed 's/^/export /'
+      echo "export JWT_ACCESS_SECRET=\"$(openssl rand -hex 32)\""
+      echo "export SEED_DEMO_PASSWORD=\"demo-$(openssl rand -hex 5)\""
+    } >"$tmp"
+    mv "$tmp" "$SECRETS"
+    echo "Generated ${SECRETS}"
+  elif ! grep -q '^export SEED_DEMO_PASSWORD=' "$SECRETS"; then
+    # A file from before the password lived there: keep its keys, add the password.
+    echo "export SEED_DEMO_PASSWORD=\"demo-$(openssl rand -hex 5)\"" >>"$SECRETS"
   fi
-  mkdir -p "$(dirname "$SECRETS")"
-  umask 077
-  {
-    (cd apps/api && node_modules/.bin/tsx src/cli/generate-qr-keys.ts) | sed 's/^/export /'
-    echo "export JWT_ACCESS_SECRET=\"$(openssl rand -hex 32)\""
-  } >"$SECRETS"
-  echo "Generated ${SECRETS}"
+  # shellcheck source=/dev/null
+  source "$SECRETS"
+  if [[ -n "$CHOSEN_PASSWORD" ]]; then
+    export SEED_DEMO_PASSWORD="$CHOSEN_PASSWORD"
+  fi
 }
 
 wait_for_db() {
@@ -43,6 +57,7 @@ wait_for_db() {
 }
 
 reset() {
+  ensure_secrets
   docker compose up -d db mailpit
   wait_for_db
   docker compose exec -T db psql -U lowisko -d postgres -v ON_ERROR_STOP=1 \
@@ -53,15 +68,14 @@ reset() {
   # Before the seed: the showcase organizations connect waters of the catalogue.
   pnpm --filter api import:waters "${PWD}/${CATALOGUE}"
   pnpm --filter api exec prisma db seed
-  ensure_secrets
-  echo "Demo database ${DB_NAME} is ready. Start it: pnpm demo:api and pnpm --filter web dev"
+  echo "Demo database ${DB_NAME} is ready. Password of every demo account: ${SEED_DEMO_PASSWORD}"
+  echo "Start it: pnpm demo:api and pnpm --filter web dev"
 }
 
 api() {
   ensure_secrets
-  # shellcheck source=/dev/null
-  source "$SECRETS"
-  export DATABASE_URL NODE_ENV=development \
+  # Test payments only (FakePaymentProvider), whatever the root .env says.
+  export DATABASE_URL NODE_ENV=development PAYMENTS_PROVIDER=fake \
     API_URL=http://localhost:3000 WEB_URL=http://localhost:5173 \
     SMTP_URL=smtp://localhost:1025 MAIL_FROM='Łowisko <no-reply@lowisko.test>'
   exec pnpm --filter api dev

@@ -155,13 +155,7 @@ async function seedUsers(tx: Tx, orgIds: Record<string, string>, passwordHash: s
     if (!emailVerifiedAt) {
       await tx.user.update({ where: { id }, data: { emailVerifiedAt: now } });
     }
-    // Like a password change (docs/07-security.md): sessions and links of the old one end.
-    await lockUserTokens(tx, id);
-    await tx.refreshToken.updateMany({
-      where: { userId: id, revokedAt: null },
-      data: { revokedAt: now },
-    });
-    await tx.oneTimeToken.deleteMany({ where: { userId: id, usedAt: null } });
+    await signOutEverywhere(tx, id, now);
     for (const { organization, role } of memberships) {
       const organizationId = orgIds[organization]!;
       await tx.membership.upsert({
@@ -173,6 +167,19 @@ async function seedUsers(tx: Tx, orgIds: Record<string, string>, passwordHash: s
     rows.push([key, id]);
   }
   return byKey(rows);
+}
+
+/**
+ * Like a password change (docs/07-security.md): sessions and links of the old password end.
+ * Every seed run sets the demo password again, so it signs the account out.
+ */
+export async function signOutEverywhere(tx: Tx, userId: string, now: Date): Promise<void> {
+  await lockUserTokens(tx, userId);
+  await tx.refreshToken.updateMany({
+    where: { userId, revokedAt: null },
+    data: { revokedAt: now },
+  });
+  await tx.oneTimeToken.deleteMany({ where: { userId, usedAt: null } });
 }
 
 async function seedPermitTypes(
@@ -296,6 +303,7 @@ export async function insertPaidPermit(tx: Tx, permit: SeedPermit): Promise<void
   });
 }
 
+/** Jan's register (DEMO_CATCHES), dated back from the Warsaw day of the run. */
 async function seedCatches(
   tx: Tx,
   userIds: Record<string, string>,

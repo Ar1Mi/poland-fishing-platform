@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { warsawDate } from '@lowisko/shared';
 import { seedDemoData } from '../prisma/seed-demo';
 import { seedReferenceData } from '../prisma/seed-reference';
 import { seedShowcaseData } from '../prisma/seed-showcase';
@@ -13,6 +15,11 @@ import { createTestDatabase, type TestDatabase } from './db/test-database';
 
 const PASSWORD = 'demo-password-1';
 const NOVEMBER = new Date('2026-11-30T10:00:00.000Z');
+// The season then starts the year before, in the closed seasons of pike and zander.
+const JANUARY = new Date('2027-01-05T10:00:00.000Z');
+// The day the clocks go forward (Europe/Warsaw): 02:00–03:00 does not exist.
+const SPRING_FORWARD = new Date('2027-03-28T10:00:00.000Z');
+const DAY = 24 * 60 * 60 * 1000;
 
 describe('seedShowcaseData', () => {
   let db: TestDatabase;
@@ -47,7 +54,7 @@ describe('seedShowcaseData', () => {
     }
   };
 
-  const seed = () => seedShowcaseData(db.prisma, { password: PASSWORD, now: NOVEMBER });
+  const seed = (now = NOVEMBER) => seedShowcaseData(db.prisma, { password: PASSWORD, now });
 
   it('stops with a hint when the OSM catalogue was not imported', async () => {
     await expect(seed()).rejects.toThrow('import data/waters/poland-osm.csv');
@@ -89,9 +96,13 @@ describe('seedShowcaseData', () => {
     );
   });
 
-  it('gives every angler a season of paid permits and catches checked by the CatchValidator', async () => {
+  it.each([
+    ['in November', NOVEMBER],
+    ['in January', JANUARY],
+    ['on the day the clocks go forward', SPRING_FORWARD],
+  ])('gives every angler a season of paid permits and checked catches %s', async (_, now) => {
     await importCatalogue();
-    await seed();
+    await seed(now);
 
     for (const angler of SHOWCASE_ANGLERS) {
       const user = await db.prisma.user.findUniqueOrThrow({
@@ -115,6 +126,66 @@ describe('seedShowcaseData', () => {
     expect(codes).not.toContain('PERMIT_NOT_ACTIVE');
     expect(codes).not.toContain('PERMIT_WATER_MISMATCH');
     expect(codes).not.toContain('CATCH_IN_FUTURE');
+    expect(catches.every((fish) => fish.caughtAt < now)).toBe(true);
+  });
+
+  it('catches after the purchase of the permit, inspects after the last catch of the outing', async () => {
+    await importCatalogue();
+    await seed();
+
+    const permits = await db.prisma.permit.findMany({
+      where: { user: { email: { in: SHOWCASE_ANGLERS.map((angler) => angler.email) } } },
+      include: { catches: true, inspections: true },
+    });
+    for (const permit of permits) {
+      for (const fish of permit.catches) {
+        expect(fish.caughtAt.getTime()).toBeGreaterThan(permit.createdAt.getTime());
+      }
+      for (const inspection of permit.inspections) {
+        expect(inspection.performedAt.getTime()).toBeGreaterThan(permit.createdAt.getTime());
+        const sameDay = permit.catches.filter(
+          (fish) => warsawDate(fish.caughtAt) === warsawDate(inspection.performedAt),
+        );
+        expect(sameDay.length).toBeGreaterThan(0);
+        expect(sameDay.every((fish) => fish.caughtAt < inspection.performedAt)).toBe(true);
+        expect(inspection.result).toBe(
+          sameDay.some((fish) => fish.syncStatus === 'REJECTED') ? 'VIOLATION' : 'OK',
+        );
+      }
+    }
+  });
+
+  it('numbers the permits in the order they were bought', async () => {
+    await importCatalogue();
+    await seed();
+
+    const permits = await db.prisma.permit.findMany({
+      where: { user: { email: { in: SHOWCASE_ANGLERS.map((angler) => angler.email) } } },
+      orderBy: { number: 'asc' },
+    });
+    const bought = permits.map((permit) => permit.createdAt.getTime());
+    expect(bought).toEqual([...bought].sort((a, b) => a - b));
+  });
+
+  it('signs the showcase accounts out on every run, as a password change does', async () => {
+    await importCatalogue();
+    await seed();
+    const angler = await db.prisma.user.findUniqueOrThrow({
+      where: { email: SHOWCASE_ANGLERS[0]!.email },
+    });
+    await db.prisma.refreshToken.create({
+      data: {
+        userId: angler.id,
+        tokenHash: 'showcase-session',
+        familyId: randomUUID(),
+        expiresAt: new Date(NOVEMBER.getTime() + 30 * DAY),
+      },
+    });
+
+    await seed();
+
+    const token = await db.prisma.refreshToken.findFirstOrThrow({ where: { userId: angler.id } });
+    expect(token.revokedAt).not.toBeNull();
   });
 
   it('records inspections only by inspectors of the organization that sold the permit', async () => {
@@ -136,7 +207,10 @@ describe('seedShowcaseData', () => {
     }
   });
 
-  it('is idempotent: a second run adds nothing', async () => {
+  it.each([
+    ['the same day', NOVEMBER],
+    ['the next day', new Date(NOVEMBER.getTime() + DAY)],
+  ])('is idempotent: a second run %s adds nothing', async (_, secondRun) => {
     await importCatalogue();
     await seed();
     const count = async () =>
@@ -150,13 +224,20 @@ describe('seedShowcaseData', () => {
       ]);
     const first = await count();
 
-    await seed();
+    await seed(secondRun);
 
     expect(await count()).toEqual(first);
   });
 });
 
 describe('prisma db seed with SEED_SHOWCASE=true', () => {
+  const runSeed = (env: NodeJS.ProcessEnv) =>
+    spawnSync('pnpm', ['exec', 'tsx', 'prisma/seed.ts'], {
+      cwd: path.join(__dirname, '..'),
+      env,
+      encoding: 'utf8',
+    });
+
   let db: TestDatabase;
 
   beforeEach(async () => {
@@ -171,14 +252,39 @@ describe('prisma db seed with SEED_SHOWCASE=true', () => {
     const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: db.url, SEED_SHOWCASE: 'true' };
     delete env.SEED_DEMO;
 
-    const run = spawnSync('pnpm', ['exec', 'tsx', 'prisma/seed.ts'], {
-      cwd: path.join(__dirname, '..'),
-      env,
-      encoding: 'utf8',
-    });
+    const run = runSeed(env);
 
     expect(run.status).not.toBe(0);
     expect(run.stderr).toContain('SEED_DEMO=true');
+    expect(await db.prisma.species.count()).toBe(0);
+  }, 60_000);
+
+  it('refuses the showcase in production before writing anything', async () => {
+    const run = runSeed({
+      ...process.env,
+      DATABASE_URL: db.url,
+      NODE_ENV: 'production',
+      SEED_DEMO: 'true',
+      SEED_SHOWCASE: 'true',
+      SEED_DEMO_PASSWORD: 'a-long-production-password',
+    });
+
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('not for NODE_ENV=production');
+    expect(await db.prisma.species.count()).toBe(0);
+  }, 60_000);
+
+  it('stops before writing anything when the OSM catalogue was not imported', async () => {
+    const run = runSeed({
+      ...process.env,
+      DATABASE_URL: db.url,
+      SEED_DEMO: 'true',
+      SEED_SHOWCASE: 'true',
+      SEED_DEMO_PASSWORD: PASSWORD,
+    });
+
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('import data/waters/poland-osm.csv');
     expect(await db.prisma.species.count()).toBe(0);
   }, 60_000);
 });

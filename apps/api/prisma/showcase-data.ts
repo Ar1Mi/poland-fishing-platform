@@ -119,6 +119,7 @@ export const SHOWCASE_ORGANIZATIONS: readonly ShowcaseOrganization[] = [
       },
     ],
     permitTypes: types(12, [3500, 12000, 42000]),
+    // regulamin: invented for the demo, no external source
     rules: [{ latinName: 'Sander lucioperca', minLengthCm: 50, dailyLimitCount: 2 }],
   },
   {
@@ -143,6 +144,7 @@ export const SHOWCASE_ORGANIZATIONS: readonly ShowcaseOrganization[] = [
       },
     ],
     permitTypes: types(13, [4500, 15000, 50000]),
+    // regulamin: invented for the demo, no external source
     rules: [{ latinName: 'Esox lucius', minLengthCm: 60, dailyLimitCount: 1 }],
   },
   {
@@ -175,6 +177,7 @@ export const SHOWCASE_ORGANIZATIONS: readonly ShowcaseOrganization[] = [
       },
     ],
     permitTypes: types(18, [2500, 8000, 30000]),
+    // regulamin: invented for the demo, no external source
     rules: [{ latinName: 'Abramis brama', minLengthCm: 30 }],
   },
 ];

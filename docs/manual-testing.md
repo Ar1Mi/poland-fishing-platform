@@ -13,7 +13,7 @@
 
 ### Демо-аккаунты
 
-Пароль у всех: `Demo-Lowisko-2026` (только локальная демо-база).
+Пароль у всех один: `pnpm demo:reset` печатает его в конце, он же лежит в `.demo/secrets.env` (`SEED_DEMO_PASSWORD`, файл вне git). Задать свой: `SEED_DEMO_PASSWORD=<от 8 символов> pnpm demo:reset`.
 
 | Кто | E-mail | Что у него есть |
 | --- | --- | --- |
