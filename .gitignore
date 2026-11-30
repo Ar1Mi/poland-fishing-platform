@@ -19,6 +19,9 @@ apps/web/src/shared/api/schema.d.ts
 !.env.example
 *.pem
 
+# local demo stand (scripts/demo.sh): QR keys and JWT secret
+.demo/
+
 # runtime
 uploads/
 *.log

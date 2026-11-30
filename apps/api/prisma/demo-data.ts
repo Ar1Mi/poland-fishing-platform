@@ -12,7 +12,7 @@ import type {
 } from '../src/generated/prisma/client';
 
 /** Fixed v4-shaped ids: a second run finds the rows of the first one. */
-const demoId = (group: number, n: number): string =>
+export const demoId = (group: number, n: number): string =>
   `de${String(group).padStart(6, '0')}-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 export const DEMO_EMAIL_DOMAIN = 'lowisko.test';

@@ -23,7 +23,9 @@
     "format:check": "prettier --check .",
     "prepare": "husky && pnpm --filter @lowisko/shared run build",
     "gen:api": "pnpm --filter api run openapi:export && pnpm --filter web run gen:api",
-    "e2e": "pnpm --filter web run e2e"
+    "e2e": "pnpm --filter web run e2e",
+    "demo:reset": "bash scripts/demo.sh reset",
+    "demo:api": "bash scripts/demo.sh api"
   },
   "lint-staged": {
     "*.{ts,tsx,mts,cts,js,mjs,cjs}": [
