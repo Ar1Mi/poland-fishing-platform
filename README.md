@@ -29,6 +29,10 @@ Praca inżynierska: *Projekt i implementacja aplikacji internetowej do zarządza
 
 Другие агенты (Codex, Cursor и т.п.) читают `AGENTS.md`.
 
+## Демо одним нажатием (macOS)
+
+Нужны Docker Desktop и Homebrew (или nvm). Двойной щелчок по `demo-start.command` в Finder ставит Node.js 24 и зависимости, заполняет демо-базу (288 водоёмов OpenStreetMap, организации, сезон уловов), запускает API и web и открывает браузер; `demo-reset.command` сначала пересоздаёт данные. Аккаунты, пароль и сценарии показа — `docs/manual-testing.md` («Запуск одним нажатием», «Перенос на другой Mac»).
+
 ## Запуск
 
 Нужны Node.js 24 LTS (версия в `.nvmrc`) и pnpm (версия в `package.json` → `packageManager`, ставится через corepack):
