@@ -27,7 +27,7 @@ import {
   DEMO_WATERS,
 } from './demo-data';
 
-type Tx = Prisma.TransactionClient;
+export type Tx = Prisma.TransactionClient;
 
 export interface DemoSeedOptions {
   /** SEED_DEMO_PASSWORD: every demo account gets it on each run. */
@@ -231,52 +231,71 @@ async function seedRules(tx: Tx, orgIds: Record<string, string>, waterIds: Recor
 
 async function seedPermits(tx: Tx, userIds: Record<string, string>, today: DateOnly) {
   for (const permit of DEMO_PERMITS) {
-    if (await tx.permit.findUnique({ where: { id: permit.id } })) {
-      continue;
-    }
     const type = DEMO_PERMIT_TYPES.find((candidate) => candidate.key === permit.type)!;
-    const validFrom = addDays(today, -permit.startsDaysAgo);
-    // Bought on its first day, at noon: the number belongs to that year.
-    const boughtAt = fromWarsawDateTimeLocal(`${validFrom}T12:00`)!;
-    // The sequence behind PermitNumberService (docs/04-data-model.md).
-    const [{ number }] = await tx.$queryRaw<[{ number: string }]>`
-      SELECT next_permit_number(${Number(validFrom.slice(0, 4))}::integer) AS number`;
-    await tx.permit.create({
-      data: {
-        id: permit.id,
-        number,
-        userId: userIds[permit.holder]!,
-        permitTypeId: type.id,
-        validFrom: toDbDate(validFrom),
-        validTo: toDbDate(permitValidTo(validFrom, type.durationDays)),
-        status: 'PAID',
-        pricePaidGrosze: type.priceGrosze,
-        createdAt: boughtAt,
-        // As PaymentsService leaves a payment confirmed by FakePaymentProvider.
-        payments: {
-          create: {
-            provider: 'FAKE',
-            sessionId: permit.paymentSessionId,
-            providerOrderId: `FAKE-${permit.paymentSessionId}`,
-            amountGrosze: type.priceGrosze,
-            status: 'SUCCEEDED',
-            rawNotification: {
-              sessionId: permit.paymentSessionId,
-              providerOrderId: `FAKE-${permit.paymentSessionId}`,
-              amountGrosze: type.priceGrosze,
-            },
-            createdAt: boughtAt,
-          },
-        },
-      },
+    await insertPaidPermit(tx, {
+      id: permit.id,
+      paymentSessionId: permit.paymentSessionId,
+      userId: userIds[permit.holder]!,
+      type,
+      validFrom: addDays(today, -permit.startsDaysAgo),
     });
   }
 }
 
+export interface SeedPermit {
+  id: string;
+  /** Payment session of the FAKE provider that paid the permit. */
+  paymentSessionId: string;
+  userId: string;
+  type: { id: string; durationDays: number; priceGrosze: number };
+  validFrom: DateOnly;
+}
+
 /**
- * Catches in the order of `caughtAt`, each checked like `POST /catches/sync` does it: the
- * effective rule of its water, and the catches already accepted for the daily limits.
+ * A permit bought on its first day at noon and paid with FakePaymentProvider, as the purchase
+ * leaves it. Created when its id is missing; an existing one is left as the app changed it.
  */
+export async function insertPaidPermit(tx: Tx, permit: SeedPermit): Promise<void> {
+  if (await tx.permit.findUnique({ where: { id: permit.id } })) {
+    return;
+  }
+  const { type, validFrom } = permit;
+  // Bought on its first day, at noon: the number belongs to that year.
+  const boughtAt = fromWarsawDateTimeLocal(`${validFrom}T12:00`)!;
+  // The sequence behind PermitNumberService (docs/04-data-model.md).
+  const [{ number }] = await tx.$queryRaw<[{ number: string }]>`
+    SELECT next_permit_number(${Number(validFrom.slice(0, 4))}::integer) AS number`;
+  await tx.permit.create({
+    data: {
+      id: permit.id,
+      number,
+      userId: permit.userId,
+      permitTypeId: type.id,
+      validFrom: toDbDate(validFrom),
+      validTo: toDbDate(permitValidTo(validFrom, type.durationDays)),
+      status: 'PAID',
+      pricePaidGrosze: type.priceGrosze,
+      createdAt: boughtAt,
+      // As PaymentsService leaves a payment confirmed by FakePaymentProvider.
+      payments: {
+        create: {
+          provider: 'FAKE',
+          sessionId: permit.paymentSessionId,
+          providerOrderId: `FAKE-${permit.paymentSessionId}`,
+          amountGrosze: type.priceGrosze,
+          status: 'SUCCEEDED',
+          rawNotification: {
+            sessionId: permit.paymentSessionId,
+            providerOrderId: `FAKE-${permit.paymentSessionId}`,
+            amountGrosze: type.priceGrosze,
+          },
+          createdAt: boughtAt,
+        },
+      },
+    },
+  });
+}
+
 async function seedCatches(
   tx: Tx,
   userIds: Record<string, string>,
@@ -284,26 +303,64 @@ async function seedCatches(
   today: DateOnly,
   now: Date,
 ) {
-  const catches = DEMO_CATCHES.map((fish) => ({
-    ...fish,
-    caughtAt: fromWarsawDateTimeLocal(`${addDays(today, -fish.daysAgo)}T${fish.time}`)!,
-  })).sort((a, b) => a.caughtAt.getTime() - b.caughtAt.getTime());
+  await insertCheckedCatches(
+    tx,
+    DEMO_CATCHES.map((fish) => ({
+      clientId: fish.clientId,
+      userId: userIds.jan!,
+      permitId: fish.permit,
+      waterId: waterIds[fish.water]!,
+      latinName: fish.latinName,
+      caughtAt: fromWarsawDateTimeLocal(`${addDays(today, -fish.daysAgo)}T${fish.time}`)!,
+      lengthCm: fish.lengthCm,
+      weightG: fish.weightG,
+      kept: fish.kept,
+    })),
+    now,
+  );
+}
 
-  const [species, rules, permits, waters] = await Promise.all([
+export interface SeedCatch {
+  clientId: string;
+  userId: string;
+  permitId: string;
+  waterId: string;
+  latinName: string;
+  caughtAt: Date;
+  lengthCm: number;
+  weightG: number | null;
+  kept: boolean;
+}
+
+/**
+ * Catches in the order of `caughtAt`, each checked like `POST /catches/sync` does it: the
+ * effective rule of its water, and the catches of the same angler already accepted for the
+ * daily limits. A catch whose clientId exists is left alone.
+ */
+export async function insertCheckedCatches(tx: Tx, input: SeedCatch[], now: Date): Promise<void> {
+  const catches = [...input].sort((a, b) => a.caughtAt.getTime() - b.caughtAt.getTime());
+  const userIds = [...new Set(catches.map((fish) => fish.userId))];
+  const [species, rules, permits, waters, acceptedRows] = await Promise.all([
     tx.species.findMany({
       where: { latinName: { in: catches.map((fish) => fish.latinName) } },
     }),
     tx.speciesRule.findMany(),
     tx.permit.findMany({
-      where: { id: { in: DEMO_PERMITS.map((permit) => permit.id) } },
+      where: { id: { in: [...new Set(catches.map((fish) => fish.permitId))] } },
       include: { permitType: { include: { waters: { select: { id: true } } } } },
     }),
-    tx.fishingWater.findMany({ where: { id: { in: Object.values(waterIds) } } }),
+    tx.fishingWater.findMany({
+      where: { id: { in: [...new Set(catches.map((fish) => fish.waterId))] } },
+    }),
+    tx.catchRecord.findMany({
+      where: { userId: { in: userIds }, syncStatus: 'ACCEPTED', kept: true },
+      select: { userId: true, speciesId: true, caughtAt: true, weightG: true, kept: true },
+    }),
   ]);
-  const accepted: SameDayCatch[] = await tx.catchRecord.findMany({
-    where: { userId: userIds.jan!, syncStatus: 'ACCEPTED', kept: true },
-    select: { speciesId: true, caughtAt: true, weightG: true, kept: true },
-  });
+  const accepted = new Map<string, SameDayCatch[]>(userIds.map((id) => [id, []]));
+  for (const { userId, ...fish } of acceptedRows) {
+    accepted.get(userId)!.push(fish);
+  }
 
   for (const fish of catches) {
     if (await tx.catchRecord.findUnique({ where: { clientId: fish.clientId } })) {
@@ -312,9 +369,9 @@ async function seedCatches(
     const { id: speciesId, isProtected } = species.find(
       (candidate) => candidate.latinName === fish.latinName,
     )!;
-    const permit = permits.find((candidate) => candidate.id === fish.permit)!;
-    const water = waters.find((candidate) => candidate.id === waterIds[fish.water])!;
-    const input = {
+    const permit = permits.find((candidate) => candidate.id === fish.permitId)!;
+    const water = waters.find((candidate) => candidate.id === fish.waterId)!;
+    const record = {
       speciesId,
       fishingWaterId: water.id,
       caughtAt: fish.caughtAt,
@@ -322,8 +379,9 @@ async function seedCatches(
       weightG: fish.weightG,
       kept: fish.kept,
     };
+    const sameDayKept = accepted.get(fish.userId)!;
     const context: CatchContext = {
-      catch: input,
+      catch: record,
       permit: {
         kind: 'PLATFORM',
         status: permit.status,
@@ -342,15 +400,15 @@ async function seedCatches(
                 (rule.fishingWaterId === null || rule.fishingWaterId === water.id))),
         ),
       ),
-      sameDayKept: accepted,
+      sameDayKept,
       now,
     };
     const violations = validateCatch(context);
     await tx.catchRecord.create({
       data: {
-        ...input,
+        ...record,
         clientId: fish.clientId,
-        userId: userIds.jan!,
+        userId: fish.userId,
         permitId: permit.id,
         syncStatus: violations.length === 0 ? 'ACCEPTED' : 'REJECTED',
         violations:
@@ -359,7 +417,7 @@ async function seedCatches(
       },
     });
     if (violations.length === 0 && fish.kept) {
-      accepted.push(input);
+      sameDayKept.push(record);
     }
   }
 }
